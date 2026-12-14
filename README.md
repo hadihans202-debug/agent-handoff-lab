@@ -25,7 +25,7 @@ Use Node.js 22 or newer. There are no runtime packages to install.
 npm test
 npm run evaluate
 npm run build
-node lab.mjs run resume
+node lab.mjs run resume --checkpoint agent-handoff-run.json
 node lab.mjs replay agent-handoff-run.json
 ```
 
@@ -33,7 +33,7 @@ The evaluator runs 14 fixed scenarios and checks accept/reject behavior, account
 
 ### Optional model-driven tool selection
 
-A deterministic worker is the default. To exercise model-driven selection, set `OPENAI_API_KEY` and `HANDOFF_MODEL` to an OpenAI model that supports function calling and run `node lab.mjs run follow-up --model`. This makes billed API requests. The request carries the available checkpoint types and their local indexes. The engine resolves the chosen index locally and checks the scope, lease, and tool order before running it. The adapter has a mocked transport test. [Function calling reference](https://developers.openai.com/api/docs/guides/function-calling)
+A deterministic worker is the default. Use a new path with `--checkpoint` to save completed tool steps even if the model stops. Open the checkpoint in the browser to inspect or continue the simulated run. To exercise model-driven selection, set `OPENAI_API_KEY` and `HANDOFF_MODEL` to an OpenAI model that supports function calling and run `node lab.mjs run follow-up --model`. This makes billed API requests. The request carries the available checkpoint types and their local indexes. The engine resolves the chosen index locally and checks the scope, lease, and tool order before running it. The adapter has a mocked transport test. [Function calling reference](https://developers.openai.com/api/docs/guides/function-calling)
 
 ## Design and limits
 

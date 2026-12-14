@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-oIkdXwfTxbQtNPOJY5YOnOfkxEXs4MIOC4m+mPwCNBI='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-g85zI9cTWXwi3fsjV4Dv0Vv3jDSN+/uLuWxOyZ0ahBw='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>Agent Handoff Lab</title>
 <style>:root{color-scheme:light;--bg:#f3f5f9;--paper:#fff;--ink:#14243d;--muted:#45566d;--line:#d7dfec;--blue:#243fa8;--tint:#e8edff;--warn:#6e360b;font:15px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
 *{box-sizing:border-box} body{margin:0} main{width:min(1170px,94%);margin:auto;padding-bottom:2rem} header,.scenario,.metrics,.buttons,.summary{display:flex;align-items:center;gap:.7rem;flex-wrap:wrap} header{justify-content:space-between;padding:2.2rem 0 1.25rem}
@@ -235,6 +235,9 @@ function transition(state, command) {
         require(next.status === 'queued' && !next.lease, 'Wait until the current worker releases the run.');
         const report = handoff(next);
         require(report.ready.length, 'Collect at least one verified result before handing off.');
+        const prior = next.handoffs.at(-1);
+        require(!prior || prior.ready.length !== report.ready.length ||
+          JSON.stringify(prior.remaining) !== JSON.stringify(report.remaining), 'No new progress since the last handoff.');
         next.handoffs.push({ ...report, status: report.remaining.length ? 'partial' : 'ready' });
         if (!report.remaining.length) next.status = 'ready';
         record(next, 'handoff', report.ready.length + ' verified item(s), ' + report.remaining.length + ' remaining.');
@@ -243,7 +246,12 @@ function transition(state, command) {
       default:
         throw new Error('Unknown lab command.');
     }
-    next.commands.push(structuredClone(command));
+    const { op, revision, minutes, worker, item, tool, account } = command;
+    const data = {
+      amend: { work: next.scope }, start: { revision }, tick: { minutes },
+      claim: { worker }, tool: { worker, item, tool, account }, repair: { item },
+    };
+    next.commands.push({ op, ...data[op] });
     return { state: next, ok: true };
   } catch (error) {
     return { state, ok: false, error: error.message };
@@ -260,7 +268,9 @@ async function runWorker(state, { choose = localAgent, budget = 20 } = {}) {
   for (let step = 0; step < budget; step++) {
     const choices = toolChoices(state);
     if (!choices.length) break;
-    const selected = await choose(choices.map(choice => ({ ...choice })));
+    let selected;
+    try { selected = await choose(choices.map(choice => ({ ...choice }))); }
+    catch (error) { return { state, ok: false, error: String(error?.message ?? error) }; }
     const result = transition(state, { ...selected, op: 'tool', worker: state.lease.worker });
     if (!result.ok) return result;
     state = result.state;
@@ -450,7 +460,7 @@ $('#import').onchange = async event => {
   input.value = '';
   if (!file || busy) return;
   if (file.size > 200000) return message('Open a lab run under 200 KB.', true);
-  busy = true;
+  busy = dropdown.disabled = $('#reset').disabled = true;
   try {
     const restored = importRun(JSON.parse(await file.text()));
     scenario = restored.scenario;
@@ -462,7 +472,7 @@ $('#import').onchange = async event => {
   } catch (error) {
     message(error.message, true);
   } finally {
-    busy = false;
+    busy = dropdown.disabled = $('#reset').disabled = false;
   }
 };
 </script>

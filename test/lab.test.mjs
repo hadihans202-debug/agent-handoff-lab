@@ -72,3 +72,36 @@ test('an interrupted browser export rebuilds checkpoints from commands, not the 
   artifact.commands.push({ op: 'tool', worker: 'Builder B', tool: 'readback', item: 'R1-1', account: 'Harbor' });
   assert.throws(() => importRun(artifact), /Saved command 5: Only the current lease holder/);
 });
+
+test('a provider failure preserves the completed checkpoint for a later retry', async () => {
+  let state = createLab(scenarios[3]);
+  state = transition(state, { op: 'start', revision: 1 }).state;
+  state = transition(state, { op: 'claim', worker: 'Builder A' }).state;
+  let calls = 0;
+  const result = await runWorker(state, { choose: choices => {
+    if (calls++ === 2) throw new Error('provider unavailable');
+    return choices[0];
+  } });
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'provider unavailable');
+  assert.equal(result.state.items[0].stage, 'readback');
+  assert.equal(Object.keys(result.state.drafts).length, 1);
+  assert.equal((await runWorker(result.state)).state.items[0].stage, 'done');
+});
+
+test('unrecognized fields from old command exports are dropped on replay', () => {
+  const { state } = importRun({ schema:'agent-handoff-run/v1', scenario:'resume',
+    commands:[{ op:'start', revision:1, extra:'should not be retained' }] });
+  assert.deepEqual(state.commands, [{ op:'start', revision:1 }]);
+});
+
+test('the same partial progress cannot emit duplicate handoffs', async () => {
+  let state = createLab(scenarios[1]);
+  state = transition(state, { op:'start', revision:1 }).state;
+  state = transition(state, { op:'claim', worker:'Builder A' }).state;
+  state = (await runWorker(state)).state;
+  state = transition(state, { op:'handoff' }).state;
+  const repeated = transition(state, { op:'handoff' });
+  assert.equal(repeated.ok, false);
+  assert.equal(repeated.state.handoffs.length, 1);
+});

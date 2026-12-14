@@ -134,7 +134,7 @@ $('#import').onchange = async event => {
   input.value = '';
   if (!file || busy) return;
   if (file.size > 200000) return message('Open a lab run under 200 KB.', true);
-  busy = true;
+  busy = dropdown.disabled = $('#reset').disabled = true;
   try {
     const restored = importRun(JSON.parse(await file.text()));
     scenario = restored.scenario;
@@ -146,6 +146,6 @@ $('#import').onchange = async event => {
   } catch (error) {
     message(error.message, true);
   } finally {
-    busy = false;
+    busy = dropdown.disabled = $('#reset').disabled = false;
   }
 };

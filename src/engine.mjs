@@ -194,6 +194,9 @@ export function transition(state, command) {
         require(next.status === 'queued' && !next.lease, 'Wait until the current worker releases the run.');
         const report = handoff(next);
         require(report.ready.length, 'Collect at least one verified result before handing off.');
+        const prior = next.handoffs.at(-1);
+        require(!prior || prior.ready.length !== report.ready.length ||
+          JSON.stringify(prior.remaining) !== JSON.stringify(report.remaining), 'No new progress since the last handoff.');
         next.handoffs.push({ ...report, status: report.remaining.length ? 'partial' : 'ready' });
         if (!report.remaining.length) next.status = 'ready';
         record(next, 'handoff', report.ready.length + ' verified item(s), ' + report.remaining.length + ' remaining.');
@@ -202,7 +205,12 @@ export function transition(state, command) {
       default:
         throw new Error('Unknown lab command.');
     }
-    next.commands.push(structuredClone(command));
+    const { op, revision, minutes, worker, item, tool, account } = command;
+    const data = {
+      amend: { work: next.scope }, start: { revision }, tick: { minutes },
+      claim: { worker }, tool: { worker, item, tool, account }, repair: { item },
+    };
+    next.commands.push({ op, ...data[op] });
     return { state: next, ok: true };
   } catch (error) {
     return { state, ok: false, error: error.message };
@@ -219,7 +227,9 @@ export async function runWorker(state, { choose = localAgent, budget = 20 } = {}
   for (let step = 0; step < budget; step++) {
     const choices = toolChoices(state);
     if (!choices.length) break;
-    const selected = await choose(choices.map(choice => ({ ...choice })));
+    let selected;
+    try { selected = await choose(choices.map(choice => ({ ...choice }))); }
+    catch (error) { return { state, ok: false, error: String(error?.message ?? error) }; }
     const result = transition(state, { ...selected, op: 'tool', worker: state.lease.worker });
     if (!result.ok) return result;
     state = result.state;
