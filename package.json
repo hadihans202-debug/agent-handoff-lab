@@ -1,0 +1,1 @@
+{"name":"agent-handoff-lab","version":"1.0.0","private":true,"type":"module","engines":{"node":">=22"},"scripts":{"build":"node build.mjs","test":"node --test","evaluate":"node lab.mjs evaluate"}}

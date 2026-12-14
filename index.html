@@ -1,0 +1,470 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-oIkdXwfTxbQtNPOJY5YOnOfkxEXs4MIOC4m+mPwCNBI='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Agent Handoff Lab</title>
+<style>:root{color-scheme:light;--bg:#f3f5f9;--paper:#fff;--ink:#14243d;--muted:#45566d;--line:#d7dfec;--blue:#243fa8;--tint:#e8edff;--warn:#6e360b;font:15px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+*{box-sizing:border-box} body{margin:0} main{width:min(1170px,94%);margin:auto;padding-bottom:2rem} header,.scenario,.metrics,.buttons,.summary{display:flex;align-items:center;gap:.7rem;flex-wrap:wrap} header{justify-content:space-between;padding:2.2rem 0 1.25rem}
+h1,h2,h3,p{margin:0} h1{font-size:clamp(1.9rem,4vw,3rem);letter-spacing:-.055em;line-height:1.14} h2{font-size:1.1rem;margin:0 0 .85rem} h3{font-size:.95rem} p,small,footer{color:var(--muted)} header p{margin-top:.55rem}
+.scenario{background:#1c2d4d;color:white;border-radius:15px;padding:1rem 1.15rem} .scenario p{color:#d8e2f7;flex:1;min-width:min(100%,20ch)} .scenario label{font-weight:700}
+button,select{font:inherit;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:.48rem .72rem;background:var(--paper);max-width:100%} button{cursor:pointer;font-weight:650} button:hover{border-color:#647aac} button:disabled{cursor:default;opacity:.6} button.primary{background:var(--blue);border-color:var(--blue);color:white} button.quiet{background:transparent;color:white;border-color:#8797b4} :focus-visible{outline:3px solid #ad7300;outline-offset:3px}
+.metrics{align-items:stretch;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin:.3rem 0 1rem}.metric,.card{background:var(--paper);border:1px solid var(--line);border-radius:13px}.metric{padding:.72rem .88rem}.metric strong{display:block;font-size:1.15rem;text-transform:capitalize}.metric small{font-weight:600}
+.layout{display:grid;grid-template-columns:minmax(0,1.18fr) minmax(0,1fr);gap:1rem}.stack{display:grid;align-content:start;gap:1rem;min-width:0}.card{padding:1rem 1.1rem;overflow-wrap:anywhere} #status{min-height:2.2rem;padding-top:.35rem;color:var(--blue)}#status.error,.blocked{color:var(--warn)} .tag{background:var(--tint);padding:.1rem .5rem;border-radius:20px;font-size:.8rem;white-space:nowrap}
+#timeline{padding-left:1.45rem;max-height:23rem;overflow:auto;margin:0}.timeline-entry,.item{border-bottom:1px solid var(--line);padding:.6rem 0}.item:last-child,.timeline-entry:last-child{border:0}.timeline-entry time{font-size:.78rem;color:var(--muted)} details{margin-top:.45rem} summary{cursor:pointer;color:var(--blue)} pre{white-space:pre-wrap;background:#f4f7ff;padding:.7rem;border-radius:7px;font-size:.8rem} .summary{justify-content:space-between}.buttons{margin:.65rem 0}.hint{margin:.35rem 0} footer{margin-top:1.2rem;font-size:.82rem}
+@media(max-width:760px){.layout{grid-template-columns:1fr}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}header{padding-top:1.3rem}.scenario p{flex-basis:100%;order:2}}</style>
+</head>
+<body>
+<main>
+<header><div><h1>Agent Handoff Lab</h1><p>Route a request, run a scoped worker, and check the evidence before handoff.</p></div><div class="buttons"><button id="download">Export run JSON</button><button id="open-run">Open saved run</button><input id="import" type="file" accept="application/json,.json" hidden></div></header>
+<section class="scenario">
+<label for="scenario">Scenario</label><select id="scenario"></select>
+<p id="guide"></p><button id="reset" class="quiet">Reset scenario</button>
+</section>
+<div id="status" role="status"></div>
+<section id="metrics" class="metrics" aria-label="Run summary"></section>
+<div class="layout">
+<div class="stack">
+<section class="card"><h2>Request and worker</h2><div id="controls"></div></section>
+<section class="card"><h2>Work and evidence</h2><div id="work"></div></section>
+</div>
+<div class="stack">
+<section class="card"><h2>Reviewer handoff</h2><div id="handoff"></div></section>
+<section class="card"><h2>Run timeline</h2><ol id="timeline"></ol></section>
+</div>
+</div>
+<footer>Synthetic accounts and tools. All decisions stay in this tab.</footer>
+</main>
+<script>
+"use strict";
+const kinds = ['lookup', 'workflow', 'page'];
+const workers = { support: ['Support'], builder: ['Builder A', 'Builder B'] };
+const limits = { lookup: 0, workflow: 12, page: 3 };
+const quietMinutes = 12;
+const leaseMinutes = 5;
+
+function require(ok, message) {
+  if (!ok) throw new Error(message);
+}
+
+function validWork(list, accounts) {
+  require(Array.isArray(list) && list.length > 0 && list.length <= 8, 'A scope needs 1–8 items.');
+  const seen = new Set();
+  return list.map(({ account, kind, units }) => {
+    require(accounts.includes(account), 'Unknown sandbox account.');
+    require(kinds.includes(kind) && Number.isSafeInteger(units) && units >= 1 && units <= 50, 'Invalid scope item.');
+    const key = account + ':' + kind;
+    require(!seen.has(key), 'A scope cannot repeat the same work for one account.');
+    seen.add(key);
+    return { account, kind, units };
+  });
+}
+
+function routeFor(work) {
+  return work.length === 1 && (work[0].kind === 'lookup' || work[0].units <= limits[work[0].kind])
+    ? 'support' : 'builder';
+}
+
+function record(state, event, summary) {
+  state.timeline.push({ number: state.timeline.length + 1, minute: state.minute, event, summary });
+}
+
+function createLab(scenario) {
+  const accounts = [...scenario.accounts];
+  const scope = validWork(scenario.work, accounts);
+  const state = {
+    name: scenario.name, minute: 0, revision: 1, lastChange: 0, route: routeFor(scope),
+    scope, status: 'collecting', items: [], lease: null, approved: null, drafts: {},
+    accounts, denied: [...(scenario.denied ?? [])], faults: { ...scenario.faults },
+    timeline: [], handoffs: [], commands: [],
+  };
+  record(state, 'intake', 'Scope revision 1 routed to ' + state.route + '.');
+  return state;
+}
+
+function draftSpec(item) {
+  return { account: item.account, kind: item.kind, units: item.units, status: 'draft' };
+}
+
+function equalsDraft(actual, expected) {
+  return actual && Object.keys(expected).every(key => actual[key] === expected[key]);
+}
+
+function taskSummary(item) {
+  return item.account + ' · ' + item.kind;
+}
+
+function start(state, revision, reason) {
+  require(state.status === 'collecting', 'This scope has already started.');
+  require(revision === state.revision, 'The scope changed. Confirm the current revision.');
+  state.approved = { revision, reason, scope: structuredClone(state.scope) };
+  state.items = state.scope.map((item, index) => ({
+    ...item, id: 'R' + revision + '-' + (index + 1), stage: 'inspect', evidence: [],
+  }));
+  state.status = 'queued';
+  record(state, 'queued', reason === 'quiet window' ? 'Queued after 12 quiet minutes.' : 'Started by explicit confirmation.');
+}
+
+function tick(state, minutes) {
+  require(Number.isSafeInteger(minutes) && minutes >= 1 && minutes <= 60, 'Advance the clock by 1–60 minutes.');
+  state.minute += minutes;
+  if (state.lease && state.minute >= state.lease.until) {
+    record(state, 'lease_expired', state.lease.worker + ' released. The next worker resumes from the saved tool result.');
+    state.lease = null;
+  }
+  if (state.status === 'collecting' && state.minute - state.lastChange >= quietMinutes) {
+    start(state, state.revision, 'quiet window');
+  }
+}
+
+function claim(state, worker) {
+  require(state.status === 'queued', 'Start the scope before claiming it.');
+  require(workers[state.route].includes(worker), 'This worker belongs to a different route.');
+  require(!state.lease, 'Another worker already owns this run.');
+  require(state.items.some(item => !['done', 'blocked'].includes(item.stage)), 'No runnable work. Resolve the blockers first.');
+  state.lease = { worker, until: state.minute + leaseMinutes };
+  record(state, 'claimed', worker + ' claimed this run for 5 minutes.');
+}
+
+function toolChoices(state) {
+  if (!state.lease || state.status !== 'queued') return [];
+  return state.items.flatMap(item => ['done', 'blocked'].includes(item.stage) ? [] :
+    [{ tool: item.stage, item: item.id, account: item.account, kind: item.kind }]);
+}
+
+function block(item, previous, reason) {
+  item.blockedAt = previous;
+  item.stage = 'blocked';
+  return reason;
+}
+
+function observe(state, item, tool) {
+  const expected = draftSpec(item);
+  const draft = state.drafts[item.id];
+  if (state.denied.includes(item.account)) return block(item, tool, 'Account access unavailable.');
+  switch (tool) {
+    case 'inspect':
+      item.evidence.push({ source: 'account inspection', account: item.account, available: true });
+      item.stage = item.kind === 'lookup' ? 'done' : 'draft';
+      return 'Account verified.';
+    case 'draft':
+      // Stable item identity makes a retry an update to the same synthetic draft.
+      state.drafts[item.id] = { ...expected, reference: 'D-' + item.id };
+      item.evidence = item.evidence.filter(entry => entry.source !== 'draft read-back' && entry.source !== 'preview check');
+      item.stage = 'readback';
+      return 'Saved simulated draft D-' + item.id + '.';
+    case 'readback': {
+      const observed = state.faults[item.account] === 'readback' && draft ? { ...draft, units: draft.units + 1 } : draft;
+      if (!equalsDraft(observed, expected)) return block(item, tool, 'Stored draft did not match the approved scope.');
+      item.evidence.push({ source: 'draft read-back', ...observed });
+      item.stage = item.kind === 'page' ? 'preview' : 'done';
+      return 'Draft identity and scope verified.';
+    }
+    case 'preview':
+      if (state.faults[item.account] === 'preview') return block(item, tool, 'Preview missed the expected render checks.');
+      item.evidence.push({ source: 'preview check', reference: draft.reference, checks: ['content visible', 'narrow layout', 'draft mode'] });
+      item.stage = 'done';
+      return 'Preview passed the fixture checks.';
+    default:
+      throw new Error('Tool is not available.');
+  }
+}
+
+function useTool(state, command) {
+  require(state.lease?.worker === command.worker, 'Only the current lease holder can call tools.');
+  const offered = toolChoices(state).find(option => option.item === command.item && option.tool === command.tool);
+  require(offered && offered.account === command.account, 'Requested tool or account is outside the current checkpoint.');
+  const item = state.items.find(row => row.id === offered.item);
+  const result = observe(state, item, offered.tool);
+  record(state, 'tool_' + offered.tool, taskSummary(item) + ' · ' + result);
+  if (!toolChoices(state).length) {
+    record(state, 'released', state.lease.worker + ' released the run.');
+    state.lease = null;
+  }
+}
+
+function handoff(state) {
+  return {
+    revision: state.approved?.revision ?? null, route: state.route, status: state.status,
+    ready: state.items.filter(item => item.stage === 'done').map(({ id, account, kind, units, evidence }) =>
+      ({ id, account, kind, units, evidence: structuredClone(evidence) })),
+    remaining: state.items.filter(item => item.stage !== 'done').map(({ id, account, kind, stage, blockedAt }) =>
+      ({ id, account, kind, stage, ...(blockedAt && { blockedAt }) })),
+    draftCount: Object.keys(state.drafts).length,
+  };
+}
+
+function transition(state, command) {
+  const next = structuredClone(state);
+  try {
+    require(next.commands.length < 150, 'This run has reached 150 recorded steps. Export it and start a new scenario.');
+    switch (command.op) {
+      case 'amend':
+        require(next.status === 'collecting', 'Started scope is fixed. Create a separate request for additional work.');
+        next.scope = validWork(command.work, next.accounts);
+        next.route = routeFor(next.scope);
+        next.lastChange = next.minute;
+        next.revision++;
+        record(next, 'scope_amended', 'Scope revision ' + next.revision + ' routed to ' + next.route + '. Quiet clock restarted.');
+        break;
+      case 'start':
+        start(next, command.revision, 'explicit confirmation');
+        break;
+      case 'tick':
+        tick(next, command.minutes);
+        break;
+      case 'claim':
+        claim(next, command.worker);
+        break;
+      case 'tool':
+        useTool(next, command);
+        break;
+      case 'repair': {
+        const item = next.items.find(row => row.id === command.item);
+        require(item?.stage === 'blocked', 'Choose a blocked item.');
+        next.denied = next.denied.filter(account => account !== item.account);
+        delete next.faults[item.account];
+        item.stage = item.blockedAt;
+        delete item.blockedAt;
+        record(next, 'fixture_repaired', 'Restored sandbox capability for ' + taskSummary(item) + '.');
+        break;
+      }
+      case 'handoff': {
+        require(next.status === 'queued' && !next.lease, 'Wait until the current worker releases the run.');
+        const report = handoff(next);
+        require(report.ready.length, 'Collect at least one verified result before handing off.');
+        next.handoffs.push({ ...report, status: report.remaining.length ? 'partial' : 'ready' });
+        if (!report.remaining.length) next.status = 'ready';
+        record(next, 'handoff', report.ready.length + ' verified item(s), ' + report.remaining.length + ' remaining.');
+        break;
+      }
+      default:
+        throw new Error('Unknown lab command.');
+    }
+    next.commands.push(structuredClone(command));
+    return { state: next, ok: true };
+  } catch (error) {
+    return { state, ok: false, error: error.message };
+  }
+}
+
+function localAgent(choices) {
+  // Interleave work across accounts by taking a fresh inspection before more writes.
+  return choices.find(choice => choice.tool === 'inspect') ?? choices[0];
+}
+
+async function runWorker(state, { choose = localAgent, budget = 20 } = {}) {
+  require(Number.isSafeInteger(budget) && budget >= 1 && budget <= 24, 'Set a tool budget from 1 to 24.');
+  for (let step = 0; step < budget; step++) {
+    const choices = toolChoices(state);
+    if (!choices.length) break;
+    const selected = await choose(choices.map(choice => ({ ...choice })));
+    const result = transition(state, { ...selected, op: 'tool', worker: state.lease.worker });
+    if (!result.ok) return result;
+    state = result.state;
+  }
+  return { state, ok: true };
+}
+
+function availableWorkers(state) { return [...workers[state.route]]; }
+
+const scenarios = [
+  {
+    id: 'follow-up', name: 'A follow-up expands the job', accounts: ['Harbor', 'Orchard'],
+    work: [{ account: 'Harbor', kind: 'workflow', units: 4 }],
+    revision: [{ account: 'Harbor', kind: 'workflow', units: 4 }, { account: 'Orchard', kind: 'page', units: 2 }],
+    guide: 'Apply the follow-up, then confirm the latest scope. Watch the request move from Support to the Builder while keeping its history.',
+  },
+  {
+    id: 'access', name: 'One of two accounts is blocked', accounts: ['Harbor', 'Orchard'],
+    work: [{ account: 'Harbor', kind: 'workflow', units: 6 }, { account: 'Orchard', kind: 'page', units: 2 }],
+    denied: ['Orchard'],
+    guide: 'Run the Builder, prepare a partial handoff, then clear the simulated access issue and resume the remaining item.',
+  },
+  {
+    id: 'preview', name: 'A saved page fails visual QA', accounts: ['Harbor', 'Orchard'],
+    work: [{ account: 'Harbor', kind: 'page', units: 2 }], faults: { Harbor: 'preview' },
+    guide: 'Run Support. A saved draft and a matching read-back are only two checkpoints. Clear the preview fault to finish QA.',
+  },
+  {
+    id: 'resume', name: 'A worker stops after saving a draft', accounts: ['Harbor', 'Orchard'],
+    work: [{ account: 'Harbor', kind: 'workflow', units: 15 }],
+    guide: 'Use Step worker twice to inspect and save. Advance five minutes, then claim the same run with the other Builder.',
+  },
+];
+
+function exportRun(scenarioId, state) {
+  return {
+    schema: 'agent-handoff-run/v1', scenario: scenarioId,
+    commands: structuredClone(state.commands),
+    snapshot: { ...handoff(state), timeline: structuredClone(state.timeline) },
+  };
+}
+
+function importRun(bundle) {
+  const scenario = scenarios.find(item => item.id === bundle?.scenario);
+  if (bundle?.schema !== 'agent-handoff-run/v1' || !scenario ||
+      !Array.isArray(bundle.commands) || bundle.commands.length > 150) {
+    throw new Error('Use an Agent Handoff Lab run export with up to 150 commands.');
+  }
+  let state = createLab(scenario);
+  for (const [index, command] of bundle.commands.entries()) {
+    const result = transition(state, command ?? {});
+    if (!result.ok) throw new Error('Saved command ' + (index + 1) + ': ' + result.error);
+    state = result.state;
+  }
+  return { scenario, state };
+}
+
+const $ = selector => document.querySelector(selector);
+const clean = value => String(value ?? '').replace(/[&<>"']/g, character => ({
+  '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;',
+})[character]);
+const pretty = value => JSON.stringify(value, null, 2);
+const dropdown = $('#scenario');
+let scenario, state, busy = false;
+
+const labels = {
+  inspect: 'Inspect account', draft: 'Save draft', readback: 'Read stored draft',
+  preview: 'Check preview', blocked: 'Blocked', done: 'Verified',
+};
+
+function button(action, label, extra = '', style = '') {
+  return '<button class="' + style + '" data-action="' + action + '" ' + extra + '>' + clean(label) + '</button>';
+}
+
+function render() {
+  const result = handoff(state);
+  const metrics = [['Route', state.route], ['State', state.status], ['Scope revision', state.revision], ['Clock', state.minute + ' min']];
+  $('#metrics').innerHTML = metrics.map(([label, value]) =>
+    '<div class="metric"><small>' + label + '</small><strong>' + clean(value) + '</strong></div>').join('');
+
+  const controls = [];
+  if (state.status === 'collecting') {
+    if (scenario.revision && state.revision === 1) controls.push(button('amend', 'Apply follow-up'));
+    controls.push(button('start', 'Start revision ' + state.revision, '', 'primary'));
+    controls.push(button('tick', 'Advance 12 minutes', 'data-minutes="12"'));
+  } else if (state.lease) {
+    controls.push(button('step', 'Step worker'), button('run', 'Run worker', '', 'primary'));
+    controls.push(button('tick', 'Advance 5 minutes', 'data-minutes="5"'));
+  } else if (state.status === 'queued') {
+    if (state.items.some(item => !['done', 'blocked'].includes(item.stage))) {
+      controls.push(...availableWorkers(state).map(worker => button('claim', 'Claim with ' + worker,
+        'data-worker="' + clean(worker) + '"')));
+    }
+    if (result.ready.length) controls.push(button('handoff', result.remaining.length ? 'Prepare partial handoff' : 'Prepare ready handoff', '', 'primary'));
+  }
+  const lease = state.lease ? clean(state.lease.worker) + ' holds the run until minute ' + state.lease.until : 'No worker holds this run';
+  $('#controls').innerHTML = '<p class="hint">' + lease + '.</p><div class="buttons">' + controls.join('') + '</div>' +
+    (state.status === 'collecting' ? '<p>Start now or wait for 12 quiet minutes. A change restarts the clock.</p>' :
+      '<p>Each tool call uses the frozen scope and the current worker lease.</p>');
+
+  const work = state.items.length ? state.items : state.scope;
+  $('#work').innerHTML = work.map(item => {
+    const heading = clean(item.account) + ' · ' + clean(item.kind) + ' · ' + clean(item.units) + ' unit(s)';
+    const evidence = item.evidence?.length ? '<details><summary>Evidence (' + item.evidence.length + ')</summary><pre>' +
+      clean(pretty(item.evidence)) + '</pre></details>' : '';
+    const repair = item.stage === 'blocked' ? '<div class="hint blocked">Stopped at ' + clean(labels[item.blockedAt]) + '</div>' +
+      button('repair', 'Clear fixture blocker', 'data-item="' + clean(item.id) + '"') : '';
+    return '<article class="item"><div class="summary"><h3>' + heading + '</h3><span class="tag">' +
+      clean(labels[item.stage] ?? 'Scope only') + '</span></div>' + repair + evidence + '</article>';
+  }).join('');
+
+  const last = state.handoffs.at(-1);
+  $('#handoff').innerHTML = last ? '<h3>' + (last.status === 'ready' ? 'Ready for review' : 'Partial progress') +
+    '</h3><p>' + last.ready.length + ' verified · ' + last.remaining.length + ' remaining · ' + last.draftCount + ' draft(s)</p>' +
+    '<details><summary>Show handoff JSON</summary><pre>' + clean(pretty(last)) + '</pre></details>' :
+    '<p>Prepare a handoff when a worker releases the run and at least one result is verified.</p>';
+
+  $('#timeline').innerHTML = [...state.timeline].reverse().map(entry =>
+    '<li class="timeline-entry"><time>Minute ' + entry.minute + '</time><p>' + clean(entry.summary) + '</p></li>').join('');
+}
+
+function message(value, error = false) {
+  $('#status').textContent = value;
+  $('#status').classList.toggle('error', error);
+}
+
+function reset() {
+  scenario = scenarios.find(item => item.id === dropdown.value);
+  state = createLab(scenario);
+  $('#guide').textContent = scenario.guide;
+  message('');
+  render();
+}
+
+function send(command) {
+  const result = transition(state, command);
+  if (!result.ok) return message(result.error, true);
+  state = result.state;
+  message(state.timeline.at(-1).summary);
+  render();
+}
+
+document.querySelector('.layout').onclick = async event => {
+  const target = event.target.closest('button[data-action]');
+  if (!target || busy) return;
+  const { action, worker, minutes, item } = target.dataset;
+  if (action === 'run' || action === 'step') {
+    const choices = toolChoices(state);
+    if (!choices.length) return;
+    busy = true;
+    dropdown.disabled = $('#reset').disabled = true;
+    try {
+      const result = await runWorker(state, { choose: localAgent, budget: action === 'step' ? 1 : 24 });
+      state = result.state;
+      message(result.error ?? state.timeline.at(-1).summary, !result.ok);
+      render();
+    } finally {
+      busy = dropdown.disabled = $('#reset').disabled = false;
+    }
+    return;
+  }
+  const commands = {
+    amend: { work: scenario.revision }, start: { revision: state.revision },
+    tick: { minutes: Number(minutes) }, claim: { worker }, repair: { item },
+  };
+  send({ op: action, ...commands[action] });
+};
+
+dropdown.innerHTML = scenarios.map(item => '<option value="' + item.id + '">' + clean(item.name) + '</option>').join('');
+dropdown.onchange = reset;
+$('#reset').onclick = reset;
+$('#download').onclick = () => {
+  const link = document.createElement('a');
+  link.download = 'agent-handoff-run.json';
+  link.href = URL.createObjectURL(new Blob([pretty(exportRun(scenario.id, state)) + '\n'], { type: 'application/json' }));
+  link.click();
+  const url = link.href;
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+reset();
+
+
+$('#open-run').onclick = () => $('#import').click();
+$('#import').onchange = async event => {
+  const input = event.currentTarget;
+  const file = input.files[0];
+  input.value = '';
+  if (!file || busy) return;
+  if (file.size > 200000) return message('Open a lab run under 200 KB.', true);
+  busy = true;
+  try {
+    const restored = importRun(JSON.parse(await file.text()));
+    scenario = restored.scenario;
+    dropdown.value = scenario.id;
+    $('#guide').textContent = scenario.guide;
+    state = restored.state;
+    message('Restored ' + state.commands.length + ' recorded commands.');
+    render();
+  } catch (error) {
+    message(error.message, true);
+  } finally {
+    busy = false;
+  }
+};
+</script>
+</body>
+</html>
